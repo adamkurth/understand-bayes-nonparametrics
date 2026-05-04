@@ -1,0 +1,64 @@
+# Ignore R / RStudio files
+.Rhistory
+.Rapp.history
+.RData
+.Ruserdata
+.Rproj.user/
+.Rproj.user
+.Rproj
+.Rprofile
+.Renviron
+.Renviron.local
+
+# R Markdown / knitr
+*.nb.html
+*_files/
+*_cache/
+*.utf8.md
+*.knit.md
+
+# LaTeX intermediate and build files
+*.aux
+*.bbl
+*.blg
+*.brf
+*.fls
+*.fdb_latexmk
+*.log
+*.out
+*.toc
+*.lof
+*.lot
+*.synctex.gz
+*.synctex
+*.xdv
+*.dvi
+*.ps
+*.nav
+*.snm
+*.vrb
+minted-cache/
+_minted*/
+
+# Compiled outputs (PDFs, HTMLs) - remove if you want to track final outputs
+*.pdf
+*.html
+
+# Computation caches and environments
+.cache/
+_cache/
+cache/
+renv/library/
+renv/history
+
+# Jupyter / Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*~
+*.swp
+

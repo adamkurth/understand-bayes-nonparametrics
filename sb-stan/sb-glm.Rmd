@@ -1,0 +1,256 @@
+---
+title: "Bayesian Nonparametric Regression: Mixture of Experts"
+author: "Adam Kurth"
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+    theme: cosmo
+    toc: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, fig.width=8, fig.height=5)
+library(rstan)
+library(ggplot2)
+library(dplyr)
+
+# Optimize Stan execution
+rstan_options(auto_write = TRUE)
+options(mc.cores = parallel::detectCores())
+```
+
+\section*{Induced Stick-Breaking Approach}
+Given data $\{x_i\}_{i=1}^n$, for \(n\) subjects suppose the joint distribution with parameter \(\Omega\) is given by:
+\begin{align*}
+X, Y \mid \Omega &\sim f(x,y \mid \omega) \\
+\Omega &\sim F_\Omega \\ 
+F_\Omega &\sim \mathrm{TSB}_K(\alpha, F_0)
+\end{align*}
+Factorize \(\omega  = (\omega_{Y\mid X}, \omega_X)\) and \(f(x,y \mid \omega) = f(y \mid x, \omega_{Y\mid X})f(x \mid \omega_X)\). Recall the TSB prior is defined as: 
+\[
+    F_\Omega(\omega) = \sum_{k=1}^K \gamma_k \delta_{\tilde{\omega}_k < \omega}(\omega) \qquad \text{where} \qquad \gamma_k = v_k \prod_{l=1}^{k-1} (1-v_l), \quad v_k \sim \mathrm{Beta}(1, \alpha), \quad \tilde{\omega}_k \sim F_0 \quad \text{(atoms)} 
+\]
+\begin{align*}
+    f(x,y) &= \int f(x,y \mid \omega) dF_\Omega(\omega) 
+    = \sum_{k=1}^K \gamma_k f(x,y \mid \tilde{\omega}_k) \\ 
+    \Rightarrow f(y \mid x) &= \frac{f(x,y)}{\int f(x,y) dy} 
+    = \sum_{k=1}^K w(x; \bar{\gamma}, \bar{\omega}_X) f(y \mid x, \tilde{\omega}_{Y\mid X, k}) 
+    \quad \text{s.t.} \quad 
+    w(x; \bar{\gamma}, \bar{\omega}_X) = \frac{\gamma_k f(x \mid \tilde{\omega}_{X,k})}{\sum_{l=1}^K \gamma_l f(x \mid \tilde{\omega}_{X,l})}
+\end{align*}
+For a specific MVN covariate distribution \(\mathcal{N}(\mu_{p \times 1}, \Sigma_{p \times p})\), the outcome model is a GLM with link function \(g(\cdot)\). \(f(x \mid \omega_X) = \mathcal{N}_p(x; \mu, \Sigma), f(y \mid x, \omega_{Y\mid X}) = \mathcal{N}_p(y; \eta, \tau^2)\), where \(\eta = g^{-1}(\beta_0 + \beta_1 x)\) \(\omega_{Y\mid X} = (\beta_0, \beta_1, \tau^2)\) so that \(\omega = (\omega_{Y\mid X}, \omega_X) = ( \mu, \Sigma, \beta_0, \beta_1, \tau^2)\). The TSB prior induces a mixture of GLMs with weights that depend on the covariate distribution. The conditional expectation of \(Y\) given \(X=x\) is then a weighted average of the conditional expectations under each mixture component:
+\[
+    f(y \mid x ) = \sum_{k=1}^K w(x; \bar{\gamma}, \bar{\omega}_X) \mathcal{N}(y ; \tilde{\beta}_{0,k} + x^\top \tilde{\beta}_{1,k}, \tau^2_k)\\
+\]
+where weights are:
+\[
+    w(x; \bar{\gamma}, \bar{\omega}_X) = \frac{ \gamma_k |\tilde{\Sigma}_k|^{-1/2} \exp\left( -\frac{1}{2} (x - \tilde{\mu}_k)^\top \tilde{\Sigma}_k^{-1} (x - \tilde{\mu}_k) \right) }{\sum_{l=1}^K \gamma_l |\tilde{\Sigma}_l|^{-1/2} \exp\left( -\frac{1}{2} (x - \tilde{\mu}_l)^\top \tilde{\Sigma}_l^{-1} (x - \tilde{\mu}_l) \right)}
+\]
+for the sequence of \( \bar{\gamma} = \{\gamma_k\}_{k=1}^K\) are the stick-breaking weights constructed from breaking locations from \(\mathrm{Beta}(1,\alpha)\), \( \tilde{\omega} = ( \bar{\omega}_{Y\mid X}, \bar{\omega}_X ) = \{ \tilde{\omega}_{Y\mid X,k}, \tilde{\omega}_{X,k}\}_{k=1}^K  = (\tilde{\mu}_k, \tilde{\Sigma}_k, \tilde{\beta}_{0,k}, \tilde{\beta}_{1,k}, \tilde{\tau}^2_k)\) are the atoms drawn independently from \(F_0\). 
+
+\begin{align*}
+    \mathbb{E} [Y \mid X=x] &= \sum_{k=1}^K w(x; \bar{\gamma}, \bar{\omega}_X) \mathbb{E}[Y \mid x, \tilde{\omega}_{Y\mid X, k}]\\
+    &= \sum_{k=1}^K w(x; \bar{\gamma}, \bar{\omega}_X) (\tilde{\beta}_{0,k} + x^\top \tilde{\beta}_{1,k})
+\end{align*}
+This last expression gives an estimate of the average we would expect among \(X=x\) as a weighted mixture of \(K\) simple linear/additive regressions. 
+
+
+\section{Simulating Synthetic Data}
+Generate some synthetic data from with a complex sinodal relationship between \(X\) and \(Y\), adding some uncertainty on boundaries to illustrate the sensible uncertainty quantification of the Bayesian non-parametric approach. We will then fit a TSB mixture of experts model to this data and visualize the posterior draws.
+```{r}
+set.seed(42)
+N <- 250
+x <- runif(N, -1.8, 1.8)
+y <- sin(3.5 * x) - 0.2 * x + rnorm(N, mean = 0, sd = 0.3)
+data.list <- list(N = N, K = 10, x = x, y = y, alpha = 1)
+
+plot(x, y, main = "Simulated Data", xlab = "X", ylab = "Y", pch = 16, col = "blue")
+```
+
+
+\section{Stan Model Specification}
+Define Stan model as string, using log-sum-exp trick to avoid numerical instability when summing the weighted likelihoods across mixture components.
+```{r}
+stan_code <- "
+data {
+  int<lower=1> N;
+  int<lower=1> K;
+  vector[N] x;
+  vector[N] y;
+  real<lower=0> alpha;
+}
+parameters {
+  vector<lower=0, upper=1>[K-1] v;
+  vector[K] mu;
+  vector<lower=0>[K] sigma_x;
+  vector[K] beta0;
+  vector[K] beta1;
+  vector<lower=0>[K] tau_y;
+}
+transformed parameters {
+  simplex[K] gam;
+  real rem = 1.0;
+  for (k in 1:(K-1)) {
+    gam[k] = v[k] * rem;
+    rem = rem * (1 - v[k]);
+  }
+  gam[K] = rem;
+}
+model {
+    // Priors
+    v ~ beta(1, alpha);
+    mu ~ normal(0, 3);
+    sigma_x ~ cauchy(0, 1);
+    beta0 ~ normal(0, 3);
+    beta1 ~ normal(0, 3);
+    tau_y ~ cauchy(0, 1);
+
+    // Likelihood via log-sum-exp
+    for (i in 1:N) {
+        vector[K] lp;
+        for (k in 1:K) {
+            lp[k] = log(gam[k]) 
+                  + normal_lpdf(x[i] | mu[k], sigma_x[k]) 
+                  + normal_lpdf(y[i] | beta0[k] + beta1[k] * x[i], tau_y[k]);
+        }
+        target += log_sum_exp(lp);
+    }
+}
+"
+```
+
+compile and fit the model to the data:
+```{r}
+fit <- stan(
+  model_code = stan_code,
+  data = data.list,
+  iter = 2000,
+  warmup = 1000,
+  chains = 2, # Kept at 2 for faster knitting; use 4 for real analyses
+  seed = 123
+)
+```
+
+\section{Posterior Inference and Visualization}
+Extract model parameters and evaluate conditional expectation \(\mathbb{E}[Y \mid X=x]\) across a grid of \(x\) values. Notice how the spread of the posteior (light blue) increases substantially at \(x=-2.5\) and \(x=2.5\) where we are extrapolating past the range of observed data, illustrating sensible uncertainty quantification.
+
+```{r}
+ext_fit <- rstan::extract(fit)
+K <- data.list$K
+n_draws <- 150 # Number of posterior functions to plot
+x_grid <- seq(-2.5, 2.5, length.out = 200)
+post_lines <- matrix(NA, nrow = n_draws, ncol = length(x_grid))
+
+# Compute E[Y | X=x] for a subset of random posterior draws
+set.seed(99)
+draw_indices <- sample(1:nrow(ext_fit$gam), n_draws)
+
+for(d in 1:n_draws) {
+  idx <- draw_indices[d]
+  
+  y_pred_grid <- sapply(x_grid, function(xi) {
+    # Calculate unnormalized log weights (Radial Basis Gating)
+    log_w <- log(ext_fit$gam[idx, ]) + 
+             dnorm(xi, ext_fit$mu[idx, ], ext_fit$sigma_x[idx, ], log=TRUE)
+    
+    # Normalize weights using log-sum-exp
+    max_log_w <- max(log_w)
+    w <- exp(log_w - max_log_w) / sum(exp(log_w - max_log_w))
+    
+    # Expected value is weighted sum of component predictions
+    sum(w * (ext_fit$beta0[idx, ] + ext_fit$beta1[idx, ] * xi))
+  })
+  post_lines[d, ] <- y_pred_grid
+}
+
+# Base plot
+plot(data.list$x, data.list$y, pch = 16, cex = 0.6, 
+     xlim = c(-2.5, 2.5), ylim = c(-3, 3),
+     xlab = "x", ylab = "y", 
+     main = "Posterior Draws: Mixture of Experts (Radial Basis Gating)")
+
+# Add light blue lines for posterior draws
+for(d in 1:n_draws){
+  lines(x_grid, post_lines[d, ], col = rgb(0.4, 0.7, 0.9, 0.15), lwd = 1.5) 
+}
+
+# Add dark blue line for posterior mean
+lines(x_grid, colMeans(post_lines), col = "darkblue", lwd = 2.5)
+```
+
+\section*{Mixture of Experts (MOE) and Gating Functions}
+Notice that the explicit form of $w(x; \bar{\gamma}, \bar{\omega}_X)$ derived above evaluates to a \textbf{Radial Basis Gating Function}. Because we induced the conditional model via a joint Gaussian mixture, the localized weighting naturally decays exponentially as $X$ moves away from the component center $\tilde{\mu}_k$. 
+
+This non-parametric approach offers several powerful advantages for flexible curve-fitting:
+\begin{enumerate}
+    \item \textbf{Complex functional forms:} Even though the individual components are simple linear regressions, the mixture easily captures highly complex relationships (e.g., sinusoidal shapes).
+    \item \textbf{Sensible Uncertainty Quantification:} Unlike classical ML approaches (which may confidently output incorrect values in unobserved spaces), Bayesian non-parametrics naturally reflect uncertainty. The spread of the posterior draws grows substantially in regions where we are extrapolating past the range of observed $(x, y)$ points.
+    \item \textbf{Alternative Gating:} Rather than deriving weights from a joint distribution, one could directly model the condition weights using a \textbf{Multinomial Logistic Gating Function}, where $w_k(x) \propto \exp(x^\top \alpha_k)$. However, the joint modeling approach (Radial Basis) handles missing covariates more naturally.
+\end{enumerate}
+
+\section*{Implementation in Stan}
+Using the log-sum-exp trick to avoid numerical instability, we evaluate the joint log-likelihood:
+\begin{align*}
+    \log f(x_i, y_i \mid \bar{\gamma}, \bar{\omega}) &= \log\left( \sum_{k=1}^K \exp\left( \log(\gamma_k) + \log \mathcal{N}(x_i \mid \tilde{\mu}_k, \tilde{\Sigma}_k) + \log \mathcal{N}(y_i \mid \tilde{\beta}_{0,k} + x_i \tilde{\beta}_{1,k}, \tilde{\tau}_k^2) \right) \right)
+\end{align*} 
+
+In Stan, we construct the stick-breaking weights safely and use `log\_sum\_exp` in the model block:
+
+\begin{verbatim}
+data {
+    int<lower=1> N;
+    int<lower=1> K;
+    vector[N] x;
+    vector[N] y;
+    real<lower=0> alpha; 
+}
+parameters {
+    vector<lower=0, upper=1>[K-1] v;
+    vector[K] mu;
+    vector<lower=0>[K] sigma_x;
+    vector[K] beta0;
+    vector[K] beta1;
+    vector<lower=0>[K] tau_y;
+}
+transformed parameters {
+    simplex[K] gam;
+    real rem = 1.0;
+    for (k in 1:(K-1)) {
+        gam[k] = v[k] * rem;
+        rem = rem * (1 - v[k]);
+    }
+    gam[K] = rem;
+}
+model {
+    // Priors
+    v ~ beta(1, alpha);
+    mu ~ normal(0, 5);
+    sigma_x ~ cauchy(0, 2);
+    beta0 ~ normal(0, 5);
+    beta1 ~ normal(0, 5);
+    tau_y ~ cauchy(0, 2);
+
+    // Likelihood via log-sum-exp
+    for (i in 1:N) {
+        vector[K] lp;
+        for (k in 1:K) {
+            lp[k] = log(gam[k]) 
+                  + normal_lpdf(x[i] | mu[k], sigma_x[k]) 
+                  + normal_lpdf(y[i] | beta0[k] + beta1[k] * x[i], tau_y[k]);
+        }
+        target += log_sum_exp(lp);
+    }
+}
+\end{verbatim}
+
+\section*{Plotting Posterior Draws in R}
+To illustrate the sensible uncertainty (greatest spread at the extrapolating boundaries) and recreate the visual of posterior draws (light blue lines) over the scatter plot:
+```{r}
+library(rstan)
+library(ggplot2)
+
+
+
+
+
+```
