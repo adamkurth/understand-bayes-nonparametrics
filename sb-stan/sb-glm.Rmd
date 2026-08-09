@@ -46,7 +46,7 @@ where weights are:
 \[
     w(x; \bar{\gamma}, \bar{\omega}_X) = \frac{ \gamma_k |\tilde{\Sigma}_k|^{-1/2} \exp\left( -\frac{1}{2} (x - \tilde{\mu}_k)^\top \tilde{\Sigma}_k^{-1} (x - \tilde{\mu}_k) \right) }{\sum_{l=1}^K \gamma_l |\tilde{\Sigma}_l|^{-1/2} \exp\left( -\frac{1}{2} (x - \tilde{\mu}_l)^\top \tilde{\Sigma}_l^{-1} (x - \tilde{\mu}_l) \right)}
 \]
-for the sequence of \( \bar{\gamma} = \{\gamma_k\}_{k=1}^K\) are the stick-breaking weights constructed from breaking locations from \(\mathrm{Beta}(1,\alpha)\), \( \tilde{\omega} = ( \bar{\omega}_{Y\mid X}, \bar{\omega}_X ) = \{ \tilde{\omega}_{Y\mid X,k}, \tilde{\omega}_{X,k}\}_{k=1}^K  = (\tilde{\mu}_k, \tilde{\Sigma}_k, \tilde{\beta}_{0,k}, \tilde{\beta}_{1,k}, \tilde{\tau}^2_k)\) are the atoms drawn independently from \(F_0\). 
+for the sequence of \( \bar{\gamma} = \{\gamma_k\}_{k=1}^K\) are the stick-breaking weights constructed from breaking locations from \(\mathrm{Beta}(1,\alpha)\) (called GEM distribution, for shared shape parameters), \( \tilde{\omega} = ( \bar{\omega}_{Y\mid X}, \bar{\omega}_X ) = \{ \tilde{\omega}_{Y\mid X,k}, \tilde{\omega}_{X,k}\}_{k=1}^K  = (\tilde{\mu}_k, \tilde{\Sigma}_k, \tilde{\beta}_{0,k}, \tilde{\beta}_{1,k}, \tilde{\tau}^2_k)\) are the atoms drawn independently from \(F_0\). 
 
 \begin{align*}
     \mathbb{E} [Y \mid X=x] &= \sum_{k=1}^K w(x; \bar{\gamma}, \bar{\omega}_X) \mathbb{E}[Y \mid x, \tilde{\omega}_{Y\mid X, k}]\\
@@ -68,8 +68,11 @@ plot(x, y, main = "Simulated Data", xlab = "X", ylab = "Y", pch = 16, col = "blu
 ```
 
 
-\section{Stan Model Specification}
-Define Stan model as string, using log-sum-exp trick to avoid numerical instability when summing the weighted likelihoods across mixture components.
+\section{Implementation in Stan}
+In Stan, we construct the stick-breaking weights safely and use `log\_sum\_exp` in the model block:
+\begin{align*}
+    \log f(x_i, y_i \mid \bar{\gamma}, \bar{\omega}) &= \log\left( \sum_{k=1}^K \exp\left( \log(\gamma_k) + \log \mathcal{N}(x_i \mid \tilde{\mu}_k, \tilde{\Sigma}_k) + \log \mathcal{N}(y_i \mid \tilde{\beta}_{0,k} + x_i \tilde{\beta}_{1,k}, \tilde{\tau}_k^2) \right) \right)
+\end{align*} 
 ```{r}
 stan_code <- "
 data {
@@ -132,6 +135,10 @@ fit <- stan(
 ```
 
 \section{Posterior Inference and Visualization}
+
+\subsection*{Mixture of Experts (MOE) and Gating Functions}
+Notice that the explicit form of $w(x; \bar{\gamma}, \bar{\omega}_X)$ derived above evaluates to a \textbf{Radial Basis Gating Function}. Because we induced the conditional model via a joint Gaussian mixture, the localized weighting naturally decays exponentially as $X$ moves away from the component center $\tilde{\mu}_k$. 
+
 Extract model parameters and evaluate conditional expectation \(\mathbb{E}[Y \mid X=x]\) across a grid of \(x\) values. Notice how the spread of the posteior (light blue) increases substantially at \(x=-2.5\) and \(x=2.5\) where we are extrapolating past the range of observed data, illustrating sensible uncertainty quantification.
 
 ```{r}
@@ -176,81 +183,5 @@ for(d in 1:n_draws){
 
 # Add dark blue line for posterior mean
 lines(x_grid, colMeans(post_lines), col = "darkblue", lwd = 2.5)
-```
-
-\section*{Mixture of Experts (MOE) and Gating Functions}
-Notice that the explicit form of $w(x; \bar{\gamma}, \bar{\omega}_X)$ derived above evaluates to a \textbf{Radial Basis Gating Function}. Because we induced the conditional model via a joint Gaussian mixture, the localized weighting naturally decays exponentially as $X$ moves away from the component center $\tilde{\mu}_k$. 
-
-This non-parametric approach offers several powerful advantages for flexible curve-fitting:
-\begin{enumerate}
-    \item \textbf{Complex functional forms:} Even though the individual components are simple linear regressions, the mixture easily captures highly complex relationships (e.g., sinusoidal shapes).
-    \item \textbf{Sensible Uncertainty Quantification:} Unlike classical ML approaches (which may confidently output incorrect values in unobserved spaces), Bayesian non-parametrics naturally reflect uncertainty. The spread of the posterior draws grows substantially in regions where we are extrapolating past the range of observed $(x, y)$ points.
-    \item \textbf{Alternative Gating:} Rather than deriving weights from a joint distribution, one could directly model the condition weights using a \textbf{Multinomial Logistic Gating Function}, where $w_k(x) \propto \exp(x^\top \alpha_k)$. However, the joint modeling approach (Radial Basis) handles missing covariates more naturally.
-\end{enumerate}
-
-\section*{Implementation in Stan}
-Using the log-sum-exp trick to avoid numerical instability, we evaluate the joint log-likelihood:
-\begin{align*}
-    \log f(x_i, y_i \mid \bar{\gamma}, \bar{\omega}) &= \log\left( \sum_{k=1}^K \exp\left( \log(\gamma_k) + \log \mathcal{N}(x_i \mid \tilde{\mu}_k, \tilde{\Sigma}_k) + \log \mathcal{N}(y_i \mid \tilde{\beta}_{0,k} + x_i \tilde{\beta}_{1,k}, \tilde{\tau}_k^2) \right) \right)
-\end{align*} 
-
-In Stan, we construct the stick-breaking weights safely and use `log\_sum\_exp` in the model block:
-
-\begin{verbatim}
-data {
-    int<lower=1> N;
-    int<lower=1> K;
-    vector[N] x;
-    vector[N] y;
-    real<lower=0> alpha; 
-}
-parameters {
-    vector<lower=0, upper=1>[K-1] v;
-    vector[K] mu;
-    vector<lower=0>[K] sigma_x;
-    vector[K] beta0;
-    vector[K] beta1;
-    vector<lower=0>[K] tau_y;
-}
-transformed parameters {
-    simplex[K] gam;
-    real rem = 1.0;
-    for (k in 1:(K-1)) {
-        gam[k] = v[k] * rem;
-        rem = rem * (1 - v[k]);
-    }
-    gam[K] = rem;
-}
-model {
-    // Priors
-    v ~ beta(1, alpha);
-    mu ~ normal(0, 5);
-    sigma_x ~ cauchy(0, 2);
-    beta0 ~ normal(0, 5);
-    beta1 ~ normal(0, 5);
-    tau_y ~ cauchy(0, 2);
-
-    // Likelihood via log-sum-exp
-    for (i in 1:N) {
-        vector[K] lp;
-        for (k in 1:K) {
-            lp[k] = log(gam[k]) 
-                  + normal_lpdf(x[i] | mu[k], sigma_x[k]) 
-                  + normal_lpdf(y[i] | beta0[k] + beta1[k] * x[i], tau_y[k]);
-        }
-        target += log_sum_exp(lp);
-    }
-}
-\end{verbatim}
-
-\section*{Plotting Posterior Draws in R}
-To illustrate the sensible uncertainty (greatest spread at the extrapolating boundaries) and recreate the visual of posterior draws (light blue lines) over the scatter plot:
-```{r}
-library(rstan)
-library(ggplot2)
-
-
-
-
-
+# ggsave("sb-stan/sb-glm.png", width = 8, height = 5)
 ```
